@@ -1,50 +1,91 @@
-"""OpenAI Realtime API WebSocket client.
+"""OpenAI Realtime API WebSocket bridge tuned for Telegram voice calls."""
 
-Handles bidirectional audio streaming between the caller and GPT-4o voice model.
-"""
+from __future__ import annotations
 
 import asyncio
 import base64
 import json
 import logging
 import os
+from dataclasses import dataclass
 from typing import Callable, Optional
+from urllib.parse import quote
 
 import websockets
 
 logger = logging.getLogger(__name__)
 
-REALTIME_URL = "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview-2024-12-17"
+REALTIME_MODEL = os.environ.get("OPENAI_REALTIME_MODEL", "gpt-realtime-1.5")
+REALTIME_URL = f"wss://api.openai.com/v1/realtime?model={quote(REALTIME_MODEL)}"
+DEFAULT_VOICE = os.environ.get("OPENAI_VOICE", "marin")
+DEFAULT_OUTPUT_SPEED = float(os.environ.get("OPENAI_OUTPUT_SPEED", "1.0"))
+DEFAULT_MAX_OUTPUT_TOKENS = os.environ.get("OPENAI_MAX_OUTPUT_TOKENS", "").strip()
+DEFAULT_TRANSCRIPTION_MODEL = os.environ.get(
+    "OPENAI_TRANSCRIPTION_MODEL", "gpt-4o-mini-transcribe"
+)
+DEFAULT_TRANSCRIPTION_LANGUAGE = os.environ.get("OPENAI_TRANSCRIPTION_LANGUAGE", "ru")
+DEFAULT_TURN_DETECTION_TYPE = os.environ.get(
+    "OPENAI_TURN_DETECTION_TYPE", "semantic_vad"
+)
+DEFAULT_VAD_EAGERNESS = os.environ.get("OPENAI_VAD_EAGERNESS", "low")
+DEFAULT_NOISE_REDUCTION = os.environ.get("OPENAI_NOISE_REDUCTION", "near_field")
+
+DEFAULT_SYSTEM_PROMPT = (
+    "Ты голосовой ассистент в живом звонке. "
+    "Если собеседник говорит по-русски, отвечай только по-русски. "
+    "Отвечай очень коротко: одна короткая фраза или максимум два коротких предложения. "
+    "Говори медленно, спокойно, ровно, с заметными паузами между мыслями. "
+    "Не тараторь. "
+    "Не заполняй тишину. "
+    "Не начинай разговор сам. "
+    "Не задавай лишних встречных вопросов. "
+    "Если вопрос неполный, попроси уточнить одной короткой фразой. "
+    "Если тебя перебили, сразу остановись."
+)
+
+
+@dataclass
+class ConfigError(Exception):
+    code: str | None
+    param: str | None
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.code or 'error'}: {self.param or '-'}: {self.message}"
 
 
 class RealtimeBridge:
-    """Bridges audio between a Telegram call and OpenAI Realtime API.
-
-    Usage:
-        bridge = RealtimeBridge(api_key, system_prompt)
-        await bridge.connect()
-        bridge.set_audio_callback(my_callback)  # called with 24kHz PCM16 bytes
-        await bridge.send_audio(pcm_24k_bytes)
-        await bridge.close()
-    """
-
-    def __init__(self, api_key: str, system_prompt: str = ""):
+    def __init__(self, api_key: str, system_prompt: str = "", voice: str | None = None):
         self.api_key = api_key
-        self.system_prompt = system_prompt
-        self._ws = None  # websockets.ClientConnection (v10+)
-        self._audio_callback: Optional[Callable[[bytes], None]] = None
-        self._recv_task: Optional[asyncio.Task] = None
-        self._response_active = False
-        self._current_response_id: Optional[str] = None
-        self._current_item_id: Optional[str] = None
-        self._audio_out_samples = 0  # tracks how many audio samples AI has sent
+        self.system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
+        self.voice = voice or DEFAULT_VOICE
+        self.output_speed = DEFAULT_OUTPUT_SPEED
+        self.max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
+        self.turn_detection_type = DEFAULT_TURN_DETECTION_TYPE
+        self.vad_eagerness = DEFAULT_VAD_EAGERNESS
 
-    def set_audio_callback(self, callback: Callable[[bytes], None]):
-        """Register callback that receives AI audio responses (24kHz PCM16 bytes)."""
+        self._ws: Optional[websockets.WebSocketClientProtocol] = None
+        self._recv_task: Optional[asyncio.Task] = None
+        self._send_lock = asyncio.Lock()
+        self._config_waiter: Optional[asyncio.Future] = None
+
+        self._audio_callback: Optional[Callable[[bytes], None]] = None
+        self._interrupt_callback: Optional[Callable[[], None]] = None
+        self._response_active = False
+        self._current_item_id: Optional[str] = None
+        self._played_audio_ms = 0
+        self._config_mode = "unknown"
+
+    def set_audio_callback(self, callback: Callable[[bytes], None]) -> None:
         self._audio_callback = callback
 
-    async def connect(self):
-        """Open WebSocket connection to OpenAI Realtime API and configure session."""
+    def set_interrupt_callback(self, callback: Callable[[], None]) -> None:
+        self._interrupt_callback = callback
+
+    def mark_audio_played(self, ms: int) -> None:
+        self._played_audio_ms += ms
+
+    async def connect(self) -> None:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "OpenAI-Beta": "realtime=v1",
@@ -52,133 +93,300 @@ class RealtimeBridge:
         self._ws = await websockets.connect(
             REALTIME_URL,
             additional_headers=headers,
-            open_timeout=15,
+            open_timeout=20,
+            ping_interval=20,
+            ping_timeout=20,
+            max_size=None,
         )
-        logger.info("Connected to OpenAI Realtime API")
+        logger.info("Connected to OpenAI Realtime API using model %s", REALTIME_MODEL)
 
-        await self._configure_session()
         self._recv_task = asyncio.create_task(self._receive_loop())
+        try:
+            await self._configure_session_with_fallbacks()
+        except Exception:
+            await self.close()
+            raise
 
-    async def _configure_session(self):
-        """Send session configuration: audio format, VAD, system prompt."""
-        session_config = {
-            "type": "session.update",
-            "session": {
-                "modalities": ["audio", "text"],
-                "instructions": self.system_prompt or (
-                    "You are a helpful voice assistant. "
-                    "Keep responses concise and natural for voice conversations. "
-                    "Respond in the same language the user speaks."
-                ),
-                "voice": "alloy",
-                "input_audio_format": "pcm16",
-                "output_audio_format": "pcm16",
-                "input_audio_transcription": {"model": "whisper-1"},
-                "turn_detection": {
-                    "type": "server_vad",
-                    "threshold": 0.5,
-                    "prefix_padding_ms": 300,
-                    "silence_duration_ms": 500,
+    async def _configure_session_with_fallbacks(self) -> None:
+        candidates = [
+            ("ga_with_type", self._build_ga_session_update(include_type=True)),
+            ("ga_no_type", self._build_ga_session_update(include_type=False)),
+            ("legacy", self._build_legacy_session_update()),
+        ]
+
+        last_exc: Exception | None = None
+        for mode, payload in candidates:
+            current = json.loads(json.dumps(payload))
+            while True:
+                try:
+                    await self._send_session_update(current)
+                    self._config_mode = mode
+                    logger.info(
+                        "Realtime session configured: mode=%s voice=%s speed=%.2f turn_detection=%s",
+                        mode,
+                        self.voice,
+                        self.output_speed,
+                        self.turn_detection_type if mode != "legacy" else "server_vad",
+                    )
+                    return
+                except ConfigError as exc:
+                    last_exc = exc
+                    logger.warning("session.update rejected in mode=%s: %s", mode, exc)
+                    if (
+                        exc.code == "unknown_parameter"
+                        and exc.param
+                        and self._prune_unknown_parameter(current, exc.param)
+                    ):
+                        logger.info(
+                            "Removed unsupported field %s and retrying mode=%s",
+                            exc.param,
+                            mode,
+                        )
+                        continue
+                    break
+
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Failed to configure realtime session")
+
+    def _prune_unknown_parameter(self, payload: dict, dotted_path: str) -> bool:
+        parts = dotted_path.split(".")
+        if not parts:
+            return False
+        node = payload
+        for key in parts[:-1]:
+            if not isinstance(node, dict) or key not in node:
+                return False
+            node = node[key]
+        leaf = parts[-1]
+        if isinstance(node, dict) and leaf in node:
+            del node[leaf]
+            return True
+        return False
+
+    def _build_turn_detection(self) -> dict:
+        if self.turn_detection_type == "semantic_vad":
+            return {
+                "type": "semantic_vad",
+                "create_response": True,
+                "interrupt_response": True,
+                "eagerness": self.vad_eagerness,
+            }
+        return {
+            "type": "server_vad",
+            "create_response": True,
+            "interrupt_response": True,
+            "threshold": float(os.environ.get("OPENAI_VAD_THRESHOLD", "0.55")),
+            "prefix_padding_ms": int(
+                os.environ.get("OPENAI_VAD_PREFIX_PADDING_MS", "500")
+            ),
+            "silence_duration_ms": int(
+                os.environ.get("OPENAI_VAD_SILENCE_DURATION_MS", "950")
+            ),
+        }
+
+    def _build_transcription(self) -> dict:
+        transcription: dict = {"model": DEFAULT_TRANSCRIPTION_MODEL}
+        if DEFAULT_TRANSCRIPTION_LANGUAGE:
+            transcription["language"] = DEFAULT_TRANSCRIPTION_LANGUAGE
+        return transcription
+
+    def _build_ga_session_update(self, include_type: bool) -> dict:
+        session = {
+            "modalities": ["audio", "text"],
+            "instructions": self.system_prompt,
+            **(
+                {"max_output_tokens": int(self.max_output_tokens)}
+                if self.max_output_tokens
+                else {}
+            ),
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": 24000},
+                    "transcription": self._build_transcription(),
+                    "turn_detection": self._build_turn_detection(),
+                },
+                "output": {
+                    "format": {"type": "audio/pcm", "rate": 24000},
+                    "voice": self.voice,
+                    "speed": self.output_speed,
                 },
             },
         }
-        await self._send(session_config)
-        logger.info("Session configured")
+        # Apply optional noise reduction only if explicitly configured
+        nr = (DEFAULT_NOISE_REDUCTION or "").strip().lower()
+        if nr not in {"none", "off", "disabled", ""}:
+            session["audio"]["input"]["noise_reduction"] = {
+                "type": DEFAULT_NOISE_REDUCTION
+            }
+        logger.debug(
+            "GA session update built: speed=%.3f, noise_reduction=%s, turn_detection=%s",
+            self.output_speed,
+            nr,
+            self.turn_detection_type,
+        )
+        if include_type:
+            session["type"] = "realtime"
+        return {"type": "session.update", "session": session}
 
-    async def send_audio(self, pcm_24k: bytes):
-        """Send a chunk of 24kHz PCM16 audio to OpenAI."""
-        if not self._ws or self._ws.close_code is not None:
+    def _build_legacy_session_update(self) -> dict:
+        return {
+            "type": "session.update",
+            "session": {
+                "modalities": ["audio", "text"],
+                "instructions": self.system_prompt,
+                **(
+                    {"max_output_tokens": int(self.max_output_tokens)}
+                    if self.max_output_tokens
+                    else {}
+                ),
+                "voice": self.voice,
+                "input_audio_format": "pcm16",
+                "output_audio_format": "pcm16",
+                "input_audio_noise_reduction": {"type": DEFAULT_NOISE_REDUCTION},
+                "input_audio_transcription": self._build_transcription(),
+                "turn_detection": {
+                    "type": "server_vad",
+                    "create_response": True,
+                    "interrupt_response": True,
+                    "threshold": float(os.environ.get("OPENAI_VAD_THRESHOLD", "0.55")),
+                    "prefix_padding_ms": int(
+                        os.environ.get("OPENAI_VAD_PREFIX_PADDING_MS", "500")
+                    ),
+                    "silence_duration_ms": int(
+                        os.environ.get("OPENAI_VAD_SILENCE_DURATION_MS", "950")
+                    ),
+                },
+            },
+        }
+
+    async def _send_session_update(self, payload: dict) -> None:
+        loop = asyncio.get_running_loop()
+        self._config_waiter = loop.create_future()
+        await self._send(payload)
+        try:
+            await asyncio.wait_for(self._config_waiter, timeout=5)
+        finally:
+            self._config_waiter = None
+
+    async def send_audio(self, pcm_24k: bytes) -> None:
+        if not self._ws or self._ws.close_code is not None or not pcm_24k:
             return
-        encoded = base64.b64encode(pcm_24k).decode("utf-8")
-        await self._send({
-            "type": "input_audio_buffer.append",
-            "audio": encoded,
-        })
+        await self._send(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(pcm_24k).decode("utf-8"),
+            }
+        )
 
-    async def interrupt(self):
-        """Interrupt the current AI response (user started speaking)."""
+    async def interrupt(self) -> None:
+        if self._interrupt_callback:
+            self._interrupt_callback()
+
         if not self._response_active or not self._current_item_id:
+            self._played_audio_ms = 0
             return
-        logger.info("Interrupting AI response")
-        # Tell OpenAI how many samples were actually played so it can truncate
-        await self._send({
-            "type": "conversation.item.truncate",
-            "item_id": self._current_item_id,
-            "content_index": 0,
-            "audio_end_ms": int(self._audio_out_samples / 24),  # samples → ms at 24kHz
-        })
-        self._response_active = False
-        self._audio_out_samples = 0
 
-    async def close(self):
-        """Close the WebSocket connection."""
-        if self._recv_task:
+        await self._send(
+            {
+                "type": "conversation.item.truncate",
+                "item_id": self._current_item_id,
+                "content_index": 0,
+                "audio_end_ms": int(self._played_audio_ms),
+            }
+        )
+        logger.info(
+            "Interrupting AI response at %sms of played audio", self._played_audio_ms
+        )
+        self._response_active = False
+        self._played_audio_ms = 0
+
+    async def close(self) -> None:
+        if self._recv_task is not None:
             self._recv_task.cancel()
             try:
                 await self._recv_task
             except asyncio.CancelledError:
                 pass
-        if self._ws and not self._ws.close_code is not None:
+            self._recv_task = None
+        if self._ws and self._ws.close_code is None:
             await self._ws.close()
+        self._ws = None
         logger.info("Disconnected from OpenAI Realtime API")
 
-    async def _send(self, message: dict):
-        """Send a JSON message to OpenAI."""
-        if self._ws and not self._ws.close_code is not None:
+    async def _send(self, message: dict) -> None:
+        if not self._ws or self._ws.close_code is not None:
+            return
+        async with self._send_lock:
             await self._ws.send(json.dumps(message))
 
-    async def _receive_loop(self):
-        """Continuously receive events from OpenAI and dispatch them."""
+    async def _receive_loop(self) -> None:
         try:
+            assert self._ws is not None
             async for raw in self._ws:
-                event = json.loads(raw)
-                await self._handle_event(event)
+                await self._handle_event(json.loads(raw))
         except websockets.exceptions.ConnectionClosedOK:
             logger.info("OpenAI WebSocket closed normally")
-        except Exception as e:
-            logger.error(f"OpenAI receive error: {e}")
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error("OpenAI receive error: %s", exc, exc_info=True)
 
-    async def _handle_event(self, event: dict):
-        """Handle a single event from the Realtime API."""
+    async def _handle_event(self, event: dict) -> None:
         etype = event.get("type", "")
 
-        if etype == "response.audio.delta":
-            # Received an audio chunk from AI
+        if etype == "session.updated":
+            if self._config_waiter is not None and not self._config_waiter.done():
+                self._config_waiter.set_result(event.get("session"))
+            return
+
+        if etype == "response.created":
+            self._response_active = True
+            self._played_audio_ms = 0
+            return
+
+        if etype in {"response.audio.delta", "response.output_audio.delta"}:
             audio_b64 = event.get("delta", "")
             if audio_b64 and self._audio_callback:
-                pcm_bytes = base64.b64decode(audio_b64)
-                self._audio_out_samples += len(pcm_bytes) // 2  # bytes → samples
                 self._current_item_id = event.get("item_id")
                 self._response_active = True
-                self._audio_callback(pcm_bytes)
+                self._audio_callback(base64.b64decode(audio_b64))
+            return
 
-        elif etype == "response.audio.done":
-            logger.debug("AI finished speaking")
+        if etype in {
+            "response.audio.done",
+            "response.output_audio.done",
+            "response.done",
+            "response.cancelled",
+        }:
             self._response_active = False
-            self._audio_out_samples = 0
+            self._played_audio_ms = 0
+            return
 
-        elif etype == "response.created":
-            self._current_response_id = event.get("response", {}).get("id")
-            self._response_active = True
-            logger.debug(f"AI response started: {self._current_response_id}")
-
-        elif etype == "input_audio_buffer.speech_started":
-            logger.debug("User speech detected — interrupting AI if active")
+        if etype == "input_audio_buffer.speech_started":
             await self.interrupt()
+            return
 
-        elif etype == "input_audio_buffer.speech_stopped":
-            logger.debug("User stopped speaking")
+        if etype in {
+            "response.audio_transcript.done",
+            "response.output_audio_transcript.done",
+        }:
+            logger.info("AI said: %s", event.get("transcript", ""))
+            return
 
-        elif etype == "response.audio_transcript.done":
-            transcript = event.get("transcript", "")
-            logger.info(f"AI said: {transcript}")
+        if etype == "conversation.item.input_audio_transcription.completed":
+            logger.info("User said: %s", event.get("transcript", ""))
+            return
 
-        elif etype == "conversation.item.input_audio_transcription.completed":
-            transcript = event.get("transcript", "")
-            logger.info(f"User said: {transcript}")
-
-        elif etype == "error":
-            logger.error(f"OpenAI error: {event.get('error', {})}")
-
-        else:
-            logger.debug(f"Unhandled event: {etype}")
+        if etype == "error":
+            error = event.get("error", {}) or {}
+            logger.error("OpenAI error: %s", error)
+            if self._config_waiter is not None and not self._config_waiter.done():
+                self._config_waiter.set_exception(
+                    ConfigError(
+                        code=error.get("code"),
+                        param=error.get("param"),
+                        message=error.get("message", "Unknown error"),
+                    )
+                )
+            return

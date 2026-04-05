@@ -1,8 +1,7 @@
-hydrogram
+pyrogram
 TgCrypto
 py-tgcalls
-openai
 websockets
-scipy
 numpy
 python-dotenv
+soxr
