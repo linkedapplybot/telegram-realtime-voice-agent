@@ -1,0 +1,8 @@
+hydrogram
+TgCrypto
+py-tgcalls
+openai
+websockets
+scipy
+numpy
+python-dotenv
