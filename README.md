@@ -1,17 +1,17 @@
 # Telegram Voice Bot
 
-Голосовой бот для Telegram, который принимает и совершает звонки и разговаривает через OpenAI Realtime API (GPT-4o). Работает как Telegram userbot — авторизуется под реальным номером телефона.
+A Telegram userbot that answers and makes voice calls using the OpenAI Realtime API (GPT-4o). Runs as a real Telegram account — authenticates with a phone number.
 
-## Возможности
+## Features
 
-- Принимает входящие голосовые звонки и отвечает голосом через OpenAI Realtime
-- Совершает исходящие звонки по команде
-- Может сам начать разговор по заданной теме
-- Поддержка Semantic VAD — корректное определение конца речи
-- Подавление фонового шума (near_field / far_field)
-- Настраиваемый системный промпт и голос
+- Answers incoming Telegram voice calls and responds with AI voice in real time
+- Makes outgoing calls on demand
+- Can initiate a conversation on a given topic
+- Semantic VAD — detects end of speech by meaning, not just silence
+- Background noise suppression (near_field / far_field)
+- Configurable system prompt and voice
 
-## Установка
+## Installation
 
 ```bash
 git clone https://github.com/linkedapplybot/telegram-realtime-voice-agent.git
@@ -21,96 +21,94 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Скопируй `.env.example` в `.env` и заполни:
+Copy `.env.example` to `.env` and fill in your credentials:
 
 ```bash
 cp .env.example .env
 ```
 
-## Настройка `.env`
+## Configuration (`.env`)
 
-| Переменная | Описание | Дефолт |
+| Variable | Description | Default |
 |---|---|---|
-| `TELEGRAM_API_ID` | API ID из my.telegram.org | обязательно |
-| `TELEGRAM_API_HASH` | API Hash из my.telegram.org | обязательно |
-| `TELEGRAM_PHONE` | Номер телефона с кодом страны | обязательно |
-| `OPENAI_API_KEY` | Ключ OpenAI API | обязательно |
-| `OPENAI_REALTIME_MODEL` | Модель Realtime API | `gpt-4o-realtime-preview` |
-| `OPENAI_VOICE` | Голос (`marin`, `alloy`, `echo`, `shimmer`, ...) | `marin` |
-| `OPENAI_OUTPUT_SPEED` | Скорость речи (0.5–2.0, 1.0 — норма) | `1.0` |
-| `SYSTEM_PROMPT` | Системный промпт для бота | встроенный |
-| `OPENAI_TURN_DETECTION_TYPE` | `semantic_vad` или `server_vad` | `semantic_vad` |
-| `OPENAI_VAD_EAGERNESS` | Чувствительность VAD: `low`, `medium`, `high` | `low` |
-| `OPENAI_NOISE_REDUCTION` | Подавление шума: `near_field`, `far_field`, `none` | `near_field` |
-| `PLAYBACK_START_FRAMES` | Кол-во кадров перед началом воспроизведения (буфер) | `28` |
-| `MAX_SILENCE_CONCEALMENT_FRAMES` | Кол-во тихих кадров при underrun перед сбросом | `2` |
-| `INPUT_NOISE_GATE_RMS` | Шумовые ворота на входе (0 = выключено) | `0` |
-| `AUTO_CALL_USER_ID` | Telegram user_id для автозвонка при старте | — |
-| `AUTO_CALL_TOPIC` | Тема, с которой бот начнёт разговор при автозвонке | — |
-| `DEBUG_AUDIO` | Запись WAV-файлов всех стадий аудио | `0` |
-| `DEBUG_AUDIO_DUMP_DIR` | Куда сохранять WAV-файлы | `./debug_audio` |
+| `TELEGRAM_API_ID` | API ID from my.telegram.org | required |
+| `TELEGRAM_API_HASH` | API Hash from my.telegram.org | required |
+| `TELEGRAM_PHONE` | Phone number with country code | required |
+| `OPENAI_API_KEY` | OpenAI API key | required |
+| `OPENAI_REALTIME_MODEL` | Realtime API model | `gpt-4o-realtime-preview` |
+| `OPENAI_VOICE` | Voice (`marin`, `alloy`, `echo`, `shimmer`, ...) | `marin` |
+| `OPENAI_OUTPUT_SPEED` | Speech speed (0.5–2.0, 1.0 = normal) | `1.0` |
+| `SYSTEM_PROMPT` | System prompt for the bot | built-in |
+| `OPENAI_TURN_DETECTION_TYPE` | `semantic_vad` or `server_vad` | `semantic_vad` |
+| `OPENAI_VAD_EAGERNESS` | VAD sensitivity: `low`, `medium`, `high` | `low` |
+| `OPENAI_NOISE_REDUCTION` | Noise suppression: `near_field`, `far_field`, `none` | `near_field` |
+| `PLAYBACK_START_FRAMES` | Frames to buffer before playback starts | `28` |
+| `MAX_SILENCE_CONCEALMENT_FRAMES` | Silent frames to play on underrun before resetting | `2` |
+| `INPUT_NOISE_GATE_RMS` | Input noise gate (0 = disabled) | `0` |
+| `AUTO_CALL_USER_ID` | Telegram user_id to call automatically on startup | — |
+| `AUTO_CALL_TOPIC` | Topic the bot will open with on auto-call | — |
+| `DEBUG_AUDIO` | Write WAV files for each audio stage | `0` |
+| `DEBUG_AUDIO_DUMP_DIR` | Directory for WAV debug files | `./debug_audio` |
 
-## Запуск
+## Running
 
 ```bash
 source .venv/bin/activate
 python main.py
 ```
 
-При первом запуске Pyrogram попросит ввести код из Telegram. Сессия сохраняется в `voice_bot_session.session`.
+On the first run Pyrogram will ask for the Telegram login code. The session is saved to `voice_bot_session.session`.
 
-## Команды
+## Commands
 
-Отправь боту (в личку) сообщение:
+Send the bot a private message:
 
-| Команда | Описание |
+| Command | Description |
 |---|---|
-| `call <user_id>` | Позвонить пользователю с id |
-| `call <user_id> <тема>` | Позвонить и начать разговор по теме |
-| `позвони <user_id>` | То же самое |
-| `позвони <user_id> <тема>` | Позвонить и начать разговор по теме |
+| `call <user_id>` | Call a user by their Telegram ID |
+| `call <user_id> <topic>` | Call and start a conversation on a topic |
 
-**Примеры:**
+**Examples:**
 ```
 call 123456789
-call 123456789 расскажи анекдот про Штирлица
-позвони 123456789 обсуди планы на выходные
+call 123456789 tell me a joke
+call 123456789 discuss weekend plans
 ```
 
-## Автозвонок при старте
+## Auto-call on startup
 
-Чтобы бот позвонил автоматически при запуске, добавь в `.env`:
+To make the bot call someone automatically when it starts, add to `.env`:
 
 ```env
 AUTO_CALL_USER_ID=123456789
-AUTO_CALL_TOPIC=Привет! Расскажи мне анекдот.
+AUTO_CALL_TOPIC=Hey! Tell me a joke.
 ```
 
-## Аудио-диагностика
+## Audio diagnostics
 
-Для отладки качества звука включи `DEBUG_AUDIO=1` — бот будет писать WAV-файлы каждой стадии обработки:
+Enable `DEBUG_AUDIO=1` to record WAV files for each processing stage:
 
-- `01_telegram_input_48k_mono.wav` — аудио от Telegram (вход)
-- `02_to_openai_24k_mono.wav` — аудио после ресэмплинга на OpenAI
-- `03_openai_out_24k_mono.wav` — аудио от OpenAI (ответ)
-- `04_telegram_playback_48k_stereo.wav` — аудио для воспроизведения
+- `01_telegram_input_48k_mono.wav` — raw audio from Telegram (input)
+- `02_to_openai_24k_mono.wav` — audio after resampling to 24kHz (sent to OpenAI)
+- `03_openai_out_24k_mono.wav` — audio received from OpenAI
+- `04_telegram_playback_48k_stereo.wav` — audio sent back to Telegram
 
-## Технические детали
+## How it works
 
-- **Входящий аудио**: PCM16 48kHz mono от Telegram → ресэмпл в 24kHz mono → OpenAI
-- **Исходящий аудио**: PCM16 24kHz mono от OpenAI → ресэмпл в 48kHz mono → дублирование в стерео → Telegram
-- **Ресэмплер**: libsoxr (высококачественный)
-- **VAD**: Semantic VAD (OpenAI) — понимает конец высказывания по смыслу, не только по паузе
-- **Прерывание**: при начале речи пользователя бот мгновенно замолкает
+- **Input**: PCM16 48kHz mono from Telegram → resample to 24kHz mono → OpenAI Realtime API
+- **Output**: PCM16 24kHz mono from OpenAI → resample to 48kHz → duplicate to stereo → Telegram
+- **Resampler**: libsoxr (high quality)
+- **VAD**: Semantic VAD — understands end of utterance by meaning, not just pause length
+- **Interruption**: bot stops speaking immediately when the user starts talking
 
-## Зависимости
+## Dependencies
 
 ```
-pyrogram      — Telegram клиент (userbot)
-TgCrypto      — шифрование для Pyrogram
-py-tgcalls    — голосовые звонки в Telegram
-websockets    — WebSocket для OpenAI Realtime API
-numpy         — обработка PCM аудио
-soxr          — высококачественный ресэмплер
-python-dotenv — загрузка .env файла
+pyrogram      — Telegram client (userbot)
+TgCrypto      — encryption for Pyrogram
+py-tgcalls    — Telegram voice calls
+websockets    — WebSocket for OpenAI Realtime API
+numpy         — PCM audio processing
+soxr          — high-quality resampler
+python-dotenv — .env file loader
 ```
